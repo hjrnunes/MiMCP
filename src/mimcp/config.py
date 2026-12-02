@@ -26,8 +26,13 @@ class Settings:
     # Recorded calls kept per session (most recent); older ones are dropped.
     max_recorded_calls: int = 1000
 
-    # Optional bearer token guarding the /api/* control plane. Empty = no auth.
+    # Bearer token guarding the /api/* control plane. Empty means create_app
+    # generates a random one at startup (and the CLI prints it); the control
+    # plane is never served unauthenticated unless insecure_no_api_auth is set.
     api_token: str = ""
+
+    # Explicit opt-out for local development: serve /api/* without auth.
+    insecure_no_api_auth: bool = False
 
     # Default MCP `instructions` returned in the initialize handshake when a
     # session does not carry its own override (see POST /api/sessions).
@@ -51,5 +56,7 @@ class Settings:
                 os.getenv("MIMCP_MAX_RECORDED_CALLS", str(cls.max_recorded_calls))
             ),
             api_token=os.getenv("MIMCP_API_TOKEN", cls.api_token),
+            insecure_no_api_auth=os.getenv("MIMCP_INSECURE_NO_API_AUTH", "").lower()
+            in ("1", "true", "yes"),
             instructions=os.getenv("MIMCP_INSTRUCTIONS", cls.instructions),
         )

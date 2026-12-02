@@ -5,7 +5,7 @@ defined at runtime with arbitrary JSON schemas and can differ per session —
 neither of which fits FastMCP's signature-inferred, global tool registry.
 
 Session routing: the ASGI wrapper around /mcp rejects requests without a valid
-session token (Bearer credential or X-MiMCP-Session header), so by the time a
+agent token (Bearer credential or X-MiMCP-Session header), so by the time a
 handler runs, the token resolves to a SessionState created via the REST plane.
 """
 
@@ -38,7 +38,7 @@ _DEFAULT_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
 
 
 def token_from_headers(headers: Any) -> str | None:
-    """Extract the session token from request headers, if present."""
+    """Extract the agent token from request headers, if present."""
     auth = headers.get("authorization")
     if auth and auth.lower().startswith("bearer "):
         return auth[7:].strip() or None
@@ -46,8 +46,8 @@ def token_from_headers(headers: Any) -> str | None:
     return token.strip() if token else None
 
 
-def _resolve_session_id(ctx: ServerRequestContext[Any]) -> str:
-    """Best-effort extraction of the session token for a request.
+def _resolve_token(ctx: ServerRequestContext[Any]) -> str:
+    """Best-effort extraction of the agent token for a request.
 
     Primary source is the token headers (checked at the ASGI gate already);
     the fallback is the token stashed on the ServerSession at initialize, then
@@ -192,7 +192,7 @@ class MiMCPServer:
         token = token_from_headers(headers)
         if token is None:
             return None
-        return self.registry.get(token)
+        return self.registry.get_by_token(token)
 
     async def _binding_middleware(self, ctx: Any, call_next: Any) -> Any:
         if ctx.method == "initialize":
@@ -203,7 +203,7 @@ class MiMCPServer:
                 state.server_session = ctx.session
                 # Stash the token so later requests resolve even if the client
                 # stops sending the custom header.
-                ctx.session._mimcp_token = state.session_id  # type: ignore[attr-defined]
+                ctx.session._mimcp_token = state.agent_token  # type: ignore[attr-defined]
                 if state.client_info is None:
                     state.client_info = _client_info(ctx)
                 if state.instructions is not None:
@@ -222,10 +222,9 @@ class MiMCPServer:
     # --- session bookkeeping ---------------------------------------------
 
     def _touch_session(self, ctx: ServerRequestContext[Any]) -> SessionState:
-        session_id = _resolve_session_id(ctx)
-        state = self.registry.get(session_id)
+        state = self.registry.get_by_token(_resolve_token(ctx))
         if state is None:
-            raise RuntimeError(f"no session for id '{session_id}'")
+            raise RuntimeError("no session for the presented token")
         state.server_session = ctx.session
         return state
 

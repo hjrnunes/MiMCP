@@ -41,7 +41,8 @@ without reinstalling.
   `ToolBehavior`, `RecordedCall`, …) plus `render_template` for inject.
 - `src/mimcp/app.py` — assembles the ASGI app: lifespan, `/mcp` token gate,
   route mounts.
-- `src/mimcp/names.py` — deterministic `adjective-animal` session tokens.
+- `src/mimcp/names.py` — deterministic `adjective-animal` session ids (a
+  handle, not a credential).
 - `tests/` — `test_registry.py` (unit), `test_rest.py` (ASGI transport),
   `test_end_to_end.py` (boots two MiMCP instances: proxy + fake upstream, and
   drives the proxy with a real MCP client).
@@ -57,13 +58,23 @@ without reinstalling.
   server-to-client requests inside that middleware while handling `initialize`
   (the read loop is parked — it deadlocks).
 - **Sessions are created via REST before the agent connects.**
-  `POST /api/sessions` returns a human-readable token; the agent presents it as
-  `Authorization: Bearer <token>` or `X-MiMCP-Session: <token>` on every
-  request. The ASGI wrapper around the `/mcp` mount rejects missing/unknown
-  tokens with 401 — there are no anonymous sessions. `_resolve_session_id()` in
-  `mcp_server.py` reads the token headers first, then a token stashed on the
-  `ServerSession` at initialize, then the connection object — keep that
-  indirection; the SDK's session-id plumbing has version-dependent quirks.
+  `POST /api/sessions` returns a readable `session_id` (used in `/api` URLs)
+  and a random `agent_token` (`secrets.token_urlsafe(32)`); the agent presents
+  the token as `Authorization: Bearer <token>` or `X-MiMCP-Session: <token>`
+  on every request. The token is returned only by `POST /api/sessions`: never
+  add it to `SessionView` or any listing/detail response, and never accept the
+  session id as a credential. `SessionRegistry.get_by_token()` is the only
+  token lookup (constant-time compare). The ASGI wrapper around the `/mcp`
+  mount rejects missing/unknown tokens with 401 — there are no anonymous
+  sessions. `_resolve_token()` in `mcp_server.py` reads the token headers
+  first, then a token stashed on the `ServerSession` at initialize, then the
+  connection object — keep that indirection; the SDK's session-id plumbing has
+  version-dependent quirks.
+- **Control-plane auth is fail-closed.** Every `/api` route except `/healthz`
+  hangs off the guarded router in `api.py`. `create_app` generates a random
+  `api_token` when none is configured (the CLI prints it), unless
+  `insecure_no_api_auth` / `MIMCP_INSECURE_NO_API_AUTH` is set. `/api` and
+  `/mcp` share a port, so the agent must never be handed the API token.
 - **Upstream connections**: the SDK client context managers must be entered
   and exited by the same task, so each `UpstreamConnection` owns a supervisor
   task (spawned into the lifespan task group) that holds the context open and

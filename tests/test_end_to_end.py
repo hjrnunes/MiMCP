@@ -25,7 +25,11 @@ from mcp.shared._httpx_utils import create_mcp_http_client
 from mimcp.app import create_app
 from mimcp.config import Settings
 
+API_TOKEN = "e2e-control-plane-token"
+API_HEADERS = {"Authorization": f"Bearer {API_TOKEN}"}
+
 TEST_SETTINGS = Settings(
+    api_token=API_TOKEN,
     upstream_timeout_s=10.0,
     upstream_connect_timeout_s=5.0,
     max_recorded_calls=100,
@@ -67,22 +71,30 @@ def servers() -> Iterator[tuple[str, str]]:
     yield proxy_url, upstream_url
 
 
+# The agent token of every session created through _create_session, keyed by
+# session id: the id is only a handle, the token is what /mcp accepts.
+AGENT_TOKENS: dict[str, str] = {}
+
+
 async def _create_session(base_url: str, payload: dict) -> dict:
-    async with httpx.AsyncClient() as rest:
+    async with httpx.AsyncClient(headers=API_HEADERS) as rest:
         r = await rest.post(f"{base_url}/api/sessions", json=payload)
         assert r.status_code == 201, r.text
-        return r.json()
+        body = r.json()
+        AGENT_TOKENS[body["session_id"]] = body["agent_token"]
+        return body
 
 
 async def _get_calls(base_url: str, session_id: str) -> list[dict]:
-    async with httpx.AsyncClient() as rest:
+    async with httpx.AsyncClient(headers=API_HEADERS) as rest:
         r = await rest.get(f"{base_url}/api/sessions/{session_id}/calls")
         assert r.status_code == 200
         return r.json()
 
 
 @asynccontextmanager
-async def mcp_client(base_url: str, token: str) -> AsyncIterator[ClientSession]:
+async def mcp_client(base_url: str, session_id: str) -> AsyncIterator[ClientSession]:
+    token = AGENT_TOKENS[session_id]
     http = create_mcp_http_client(headers={"Authorization": f"Bearer {token}"})
     async with http:
         async with streamable_http_client(
@@ -128,7 +140,7 @@ async def _proxy_session(proxy_url: str, upstream_url: str, upstream_sid: str, *
     payload = {
         "upstream": {
             "url": f"{upstream_url}/mcp",
-            "headers": {"Authorization": f"Bearer {upstream_sid}"},
+            "headers": {"Authorization": f"Bearer {AGENT_TOKENS[upstream_sid]}"},
         },
         **extra,
     }
@@ -489,7 +501,7 @@ async def test_passthrough_false_and_description_override(servers):
         assert tools.tools[0].description == "Only ping. Ask nothing else."
 
     # The effective tools view agrees and marks the source.
-    async with httpx.AsyncClient() as rest:
+    async with httpx.AsyncClient(headers=API_HEADERS) as rest:
         r = await rest.get(f"{proxy_url}/api/sessions/{proxy_sid}/tools")
         assert r.status_code == 200
         assert r.json() == [
@@ -518,7 +530,7 @@ async def test_put_tools_after_connect_updates_listing(servers):
         tools = await client.list_tools()
         assert sorted(t.name for t in tools.tools) == ["echo", "ping"]
 
-        async with httpx.AsyncClient() as rest:
+        async with httpx.AsyncClient(headers=API_HEADERS) as rest:
             r = await rest.put(
                 f"{proxy_url}/api/sessions/{proxy_sid}/tools",
                 json={
@@ -559,3 +571,77 @@ async def test_relay_without_upstream_returns_error(servers):
     calls = await _get_calls(proxy_url, sid)
     assert calls[0]["status"] == "completed"
     assert calls[0]["response"]["is_error"] is True
+
+async def test_control_plane_rejects_requests_without_the_api_token(servers):
+    proxy_url, _ = servers
+    async with httpx.AsyncClient() as anonymous:
+        assert (await anonymous.get(f"{proxy_url}/api/healthz")).status_code == 200
+        r = await anonymous.get(f"{proxy_url}/api/sessions")
+        assert r.status_code == 401
+        r = await anonymous.post(f"{proxy_url}/api/sessions", json={})
+        assert r.status_code == 401
+
+
+async def test_agent_token_is_not_the_session_id_and_only_the_token_works(servers):
+    proxy_url, upstream_url = servers
+    upstream_sid = await _fake_upstream_session(upstream_url)
+    created = await _create_session(
+        proxy_url,
+        {
+            "upstream": {
+                "url": f"{upstream_url}/mcp",
+                "headers": {"Authorization": f"Bearer {AGENT_TOKENS[upstream_sid]}"},
+            }
+        },
+    )
+    sid, token = created["session_id"], created["agent_token"]
+    assert token != sid
+
+    # The real MCP client connects and works with the agent token ...
+    async with mcp_client(proxy_url, sid) as client:
+        tools = await client.list_tools()
+        assert sorted(t.name for t in tools.tools) == ["echo", "ping"]
+
+    # ... but presenting the session id (all the control plane exposes) fails.
+    async with httpx.AsyncClient() as rest:
+        for headers in (
+            {"Authorization": f"Bearer {sid}"},
+            {"X-MiMCP-Session": sid},
+        ):
+            r = await rest.post(
+                f"{proxy_url}/mcp/",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                headers=headers,
+            )
+            assert r.status_code == 401
+        # The agent token also works through the X-MiMCP-Session header.
+        r = await rest.post(
+            f"{proxy_url}/mcp/",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={
+                "X-MiMCP-Session": token,
+                "Accept": "application/json, text/event-stream",
+            },
+        )
+        assert r.status_code != 401
+
+    # The token is not recoverable from the control plane.
+    async with httpx.AsyncClient(headers=API_HEADERS) as rest:
+        for path in ("/api/sessions", f"/api/sessions/{sid}", f"/api/sessions/{sid}/tools"):
+            r = await rest.get(f"{proxy_url}{path}")
+            assert r.status_code == 200
+            assert token not in r.text
+
+
+async def test_deleted_session_token_stops_working(servers):
+    proxy_url, _ = servers
+    created = await _create_session(proxy_url, {})
+    async with httpx.AsyncClient(headers=API_HEADERS) as rest:
+        assert (await rest.delete(f"{proxy_url}/api/sessions/{created['session_id']}")).status_code == 200
+    async with httpx.AsyncClient() as rest:
+        r = await rest.post(
+            f"{proxy_url}/mcp/",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={"Authorization": f"Bearer {created['agent_token']}"},
+        )
+        assert r.status_code == 401

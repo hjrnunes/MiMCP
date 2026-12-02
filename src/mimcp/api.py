@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from .config import Settings
@@ -25,16 +27,20 @@ def create_api_router(
     mcp: MiMCPServer,
     settings: Settings,
 ) -> APIRouter:
-    router = APIRouter(prefix="/api")
-
     def require_auth(authorization: str | None = Header(default=None)) -> None:
-        if not settings.api_token:
+        if settings.insecure_no_api_auth:
             return
-        expected = f"Bearer {settings.api_token}"
-        if authorization != expected:
-            raise HTTPException(status_code=401, detail="invalid or missing token")
+        # Fail closed: with no token configured nothing can authenticate.
+        if not settings.api_token or authorization is None:
+            raise _unauthorized()
+        expected = f"Bearer {settings.api_token}".encode()
+        if not hmac.compare_digest(authorization.encode(), expected):
+            raise _unauthorized()
 
-    guard = [Depends(require_auth)]
+    # Everything except /healthz hangs off `router`, so a route added later is
+    # guarded unless it is deliberately put on the public router.
+    public = APIRouter(prefix="/api")
+    router = APIRouter(dependencies=[Depends(require_auth)])
 
     def _session_or_404(session_id: str) -> SessionState:
         state = registry.get(session_id)
@@ -71,15 +77,13 @@ def create_api_router(
 
     # --- health ----------------------------------------------------------
 
-    @router.get("/healthz")
+    @public.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
     # --- sessions --------------------------------------------------------
 
-    @router.post(
-        "/sessions", response_model=CreatedSessionView, status_code=201, dependencies=guard
-    )
+    @router.post("/sessions", response_model=CreatedSessionView, status_code=201)
     async def create_session(body: SessionConfig, request: Request) -> CreatedSessionView:
         _validate_tools(_FakeState(body), body.tools)
         state = registry.create(body)
@@ -89,21 +93,22 @@ def create_api_router(
             )
         return CreatedSessionView(
             **state.view(),
+            agent_token=state.agent_token,
             mcp=McpTarget(
                 url=f"{request.base_url}mcp",
-                headers={"Authorization": f"Bearer {state.session_id}"},
+                headers={"Authorization": f"Bearer {state.agent_token}"},
             ),
         )
 
-    @router.get("/sessions", response_model=list[SessionView], dependencies=guard)
+    @router.get("/sessions", response_model=list[SessionView])
     async def list_sessions() -> list[SessionView]:
         return [_session_view(s) for s in registry.list()]
 
-    @router.get("/sessions/{session_id}", response_model=SessionView, dependencies=guard)
+    @router.get("/sessions/{session_id}", response_model=SessionView)
     async def get_session(session_id: str) -> SessionView:
         return _session_view(_session_or_404(session_id))
 
-    @router.delete("/sessions/{session_id}", dependencies=guard)
+    @router.delete("/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, str]:
         state = _session_or_404(session_id)
         await upstreams.disconnect(session_id)
@@ -112,7 +117,7 @@ def create_api_router(
 
     # --- tools -----------------------------------------------------------
 
-    @router.get("/sessions/{session_id}/tools", response_model=list[ToolInfo], dependencies=guard)
+    @router.get("/sessions/{session_id}/tools", response_model=list[ToolInfo])
     async def get_tools(session_id: str) -> list[ToolInfo]:
         state = _session_or_404(session_id)
         try:
@@ -129,7 +134,7 @@ def create_api_router(
             for tool in tools
         ]
 
-    @router.put("/sessions/{session_id}/tools", dependencies=guard)
+    @router.put("/sessions/{session_id}/tools")
     async def set_tools(session_id: str, body: SetToolsRequest) -> dict[str, object]:
         state = _session_or_404(session_id)
         _validate_tools(state, body.tools)
@@ -157,14 +162,21 @@ def create_api_router(
 
     # --- recorded calls --------------------------------------------------
 
-    @router.get(
-        "/sessions/{session_id}/calls", response_model=list[RecordedCall], dependencies=guard
-    )
+    @router.get("/sessions/{session_id}/calls", response_model=list[RecordedCall])
     async def list_calls(session_id: str) -> list[RecordedCall]:
         state = _session_or_404(session_id)
         return list(state.recorded_calls)
 
-    return router
+    public.include_router(router)
+    return public
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=401,
+        detail="invalid or missing control-plane token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 class _FakeState:
