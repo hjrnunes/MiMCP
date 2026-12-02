@@ -32,7 +32,8 @@ without reinstalling.
   routing, the initialize-binding middleware, the tool overlay merge, and the
   tool-call interception engine (relay / override / inject).
 - `src/mimcp/registry.py` — `SessionRegistry` / `SessionState`: per-session
-  overlay, upstream config, instructions, recorded calls.
+  overlay, upstream config, instructions, recorded calls, call counts, and
+  the staged close (`close()` seals the final snapshot).
 - `src/mimcp/upstream.py` — `UpstreamConnection` / `UpstreamManager`: one
   supervised, reconnecting `ClientSession` per session, driven by a
   request-queue supervisor task.
@@ -43,7 +44,8 @@ without reinstalling.
   route mounts.
 - `src/mimcp/names.py` — deterministic `adjective-animal` session ids (a
   handle, not a credential).
-- `tests/` — `test_registry.py` (unit), `test_rest.py` (ASGI transport),
+- `tests/` — `test_registry.py` (unit: recording, counts, close, strict fit
+  checks), `test_rest.py` (ASGI transport),
   `test_end_to_end.py` (boots two MiMCP instances: proxy + fake upstream, and
   drives the proxy with a real MCP client).
 
@@ -75,6 +77,30 @@ without reinstalling.
   `api_token` when none is configured (the CLI prints it), unless
   `insecure_no_api_auth` / `MIMCP_INSECURE_NO_API_AUTH` is set. `/api` and
   `/mcp` share a port, so the agent must never be handed the API token.
+- **Record before forwarding.** `_on_call_tool` calls `SessionState.begin_call`
+  (status `pending`) before anything is forwarded, then `finish_call`, or
+  `abandon_call` (status `unfinished`) from the `except BaseException` path.
+  Never write a record only after the call returns: a cancellation would
+  escape unrecorded. The handler runs inside an `anyio.CancelScope` that
+  `SessionState.close()` cancels when the drain deadline passes; keep the
+  `scope.cancelled_caught` branch. `finish_call`/`abandon_call` ignore a call
+  that is no longer `pending`, so a late result never rewrites a sealed record.
+- **Counts, not guesses.** The recording is a plain capped `deque` evicted by
+  hand in `begin_call`; `total`/`retained`/`dropped`/`unfinished` are counters
+  on `SessionState` (an evicted call can still be in flight, tracked in
+  `_inflight`). `counts().complete` is the one definition of "nothing missing".
+- **Lifecycle vs. connection.** `lifecycle` (`open`/`closing`/`closed`) is the
+  controller's stage; `status` (`pending`/`connected`/`disconnected`) is the
+  live agent connection, driven by `connection_opened`/`connection_closed`.
+  The close hook is registered on the SDK connection's `exit_stack` at
+  `initialize` (`MiMCPServer._track_connection`). The `/mcp` gate answers `409`
+  only for a `closed` session; while `closing` the handler refuses new
+  `tools/call`s. `close()` seals one immutable `SessionSnapshot`.
+- **Strict inject.** `ToolBehavior.strict` (or the session's `strict`) decides
+  whether `MiMCPServer._inject` applies a misfit tamper (permissive, the
+  default) or relays the upstream result untouched. Both record an
+  `InjectionReport`. New fit checks belong in `models.py` next to
+  `patch_mismatches`.
 - **Upstream connections**: the SDK client context managers must be entered
   and exited by the same task, so each `UpstreamConnection` owns a supervisor
   task (spawned into the lifespan task group) that holds the context open and

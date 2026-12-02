@@ -7,6 +7,7 @@ proxy a real streamable-HTTP upstream without any extra fixtures.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import socket
@@ -44,9 +45,9 @@ def _free_port() -> int:
     return port
 
 
-def _boot_server() -> str:
+def _boot_server(settings: Settings = TEST_SETTINGS) -> str:
     port = _free_port()
-    app = create_app(TEST_SETTINGS)
+    app = create_app(settings)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -516,6 +517,7 @@ async def test_passthrough_false_and_description_override(servers):
                         "structured_patch": None,
                         "resync_text": False,
                         "delay_s": 0.0,
+                        "strict": None,
                     },
             }
         ]
@@ -645,3 +647,418 @@ async def test_deleted_session_token_stops_working(servers):
             headers={"Authorization": f"Bearer {created['agent_token']}"},
         )
         assert r.status_code == 401
+
+# --- recording, counts, staged close, connection status, strict ------------
+
+
+async def _snapshot(base_url: str, session_id: str) -> dict:
+    async with httpx.AsyncClient(headers=API_HEADERS) as rest:
+        r = await rest.get(f"{base_url}/api/sessions/{session_id}/snapshot")
+        assert r.status_code == 200, r.text
+        return r.json()
+
+
+async def _wait_for_snapshot(base_url: str, session_id: str, predicate, timeout: float = 5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        snap = await _snapshot(base_url, session_id)
+        if predicate(snap):
+            return snap
+        assert time.monotonic() < deadline, f"condition not met; last snapshot: {snap}"
+        await asyncio.sleep(0.05)
+
+
+async def _slow_session(proxy_url: str, delay_s: float, **extra) -> str:
+    """A no-upstream session whose `slow` tool answers after `delay_s`."""
+    created = await _create_session(
+        proxy_url,
+        {
+            "tools": [
+                {
+                    "name": "slow",
+                    "input_schema": {"type": "object"},
+                    "behavior": {
+                        "type": "override",
+                        "response": {"text": "done"},
+                        "delay_s": delay_s,
+                    },
+                }
+            ],
+            **extra,
+        },
+    )
+    return created["session_id"]
+
+
+async def test_call_is_recorded_pending_before_it_finishes(servers):
+    proxy_url, _ = servers
+    sid = await _slow_session(proxy_url, 0.8)
+
+    async with mcp_client(proxy_url, sid) as client:
+        call = asyncio.create_task(client.call_tool("slow", {"n": 1}))
+        snap = await _wait_for_snapshot(proxy_url, sid, lambda s: len(s["calls"]) == 1)
+
+        # Visible while the upstream/handler is still working on it.
+        record = snap["calls"][0]
+        assert record["status"] == "pending"
+        assert (record["tool"], record["arguments"], record["seq"]) == ("slow", {"n": 1}, 1)
+        assert record["started_at"] > 0
+        assert record["finished_at"] is None and record["duration_ms"] is None
+        assert record["response"] is None
+        counts = snap["integrity"]["counts"]
+        assert (counts["total"], counts["in_flight"], counts["complete"]) == (1, 1, False)
+
+        result = await call
+        assert result.content[0].text == "done"
+
+    snap = await _snapshot(proxy_url, sid)
+    record = snap["calls"][0]
+    assert record["status"] == "completed" and record["response"]["text"] == "done"
+    assert record["duration_ms"] >= 700 and record["finished_at"] is not None
+    assert snap["integrity"]["counts"]["complete"] is True
+
+
+async def test_cancelled_call_is_kept_as_unfinished(servers):
+    proxy_url, _ = servers
+    sid = await _slow_session(proxy_url, 30.0)
+
+    async with mcp_client(proxy_url, sid) as client:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(client.call_tool("slow", {}), 0.4)
+        snap = await _wait_for_snapshot(
+            proxy_url, sid, lambda s: s["calls"] and s["calls"][0]["status"] != "pending"
+        )
+
+    record = snap["calls"][0]
+    assert record["status"] == "unfinished"
+    assert record["unfinished_reason"] == "cancelled"
+    assert record["finished_at"] is not None
+    counts = snap["integrity"]["counts"]
+    assert (counts["total"], counts["unfinished"], counts["in_flight"], counts["complete"]) == (
+        1, 1, 0, False,
+    )
+
+
+async def test_calls_slow_upstream_cancelled_mid_flight_leave_a_record(servers):
+    """The same guarantee through a real upstream hop (relay), not an override."""
+    proxy_url, upstream_url = servers
+    upstream_sid = await _slow_session(upstream_url, 30.0)
+    proxy_sid = await _proxy_session(proxy_url, upstream_url, upstream_sid)
+
+    async with mcp_client(proxy_url, proxy_sid) as client:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(client.call_tool("slow", {"q": 1}), 0.5)
+        snap = await _wait_for_snapshot(
+            proxy_url, proxy_sid, lambda s: s["calls"] and s["calls"][0]["status"] != "pending"
+        )
+    record = snap["calls"][0]
+    assert (record["tool"], record["arguments"], record["status"]) == ("slow", {"q": 1}, "unfinished")
+    assert record["behavior"] == "relay"
+
+
+async def test_close_drains_in_flight_calls_and_refuses_new_ones(servers):
+    proxy_url, _ = servers
+    sid = await _slow_session(proxy_url, 0.8)
+
+    async with mcp_client(proxy_url, sid) as client:
+        await client.list_tools()
+        call = asyncio.create_task(client.call_tool("slow", {}))
+        await _wait_for_snapshot(proxy_url, sid, lambda s: len(s["calls"]) == 1)
+
+        async def close() -> httpx.Response:
+            async with httpx.AsyncClient(headers=API_HEADERS, timeout=10) as rest:
+                return await rest.post(
+                    f"{proxy_url}/api/sessions/{sid}/close", json={"drain_timeout_s": 5}
+                )
+
+        closing = asyncio.create_task(close())
+        snap = await _wait_for_snapshot(
+            proxy_url, sid, lambda s: s["session"]["lifecycle"] == "closing"
+        )
+        assert snap["integrity"]["sealed"] is False
+
+        # While closing: a new call is refused (as a tool error), not queued
+        # or forwarded, and it does not become a recorded call.
+        refused = await client.call_tool("slow", {"late": True})
+        assert refused.is_error and "closing" in refused.content[0].text
+
+        # The in-flight call still completes for the agent, and close waits for it.
+        result = await call
+        assert result.content[0].text == "done" and not result.is_error
+        response = await closing
+
+    assert response.status_code == 200
+    final = response.json()
+    assert final["session"]["lifecycle"] == "closed" and final["integrity"]["sealed"] is True
+    drain = final["integrity"]["drain"]
+    assert (drain["in_flight_at_start"], drain["drained"], drain["timed_out"], drain["abandoned"]) == (
+        1, True, False, 0,
+    )
+    assert [c["status"] for c in final["calls"]] == ["completed"]
+    counts = final["integrity"]["counts"]
+    assert (counts["total"], counts["unfinished"], counts["complete"], counts["refused"]) == (1, 0, True, 1)
+
+    # Once sealed, the gate refuses everything with 409.
+    async with httpx.AsyncClient() as raw:
+        r = await raw.post(
+            f"{proxy_url}/mcp/",
+            json={"jsonrpc": "2.0", "id": 9, "method": "tools/list"},
+            headers={"Authorization": f"Bearer {AGENT_TOKENS[sid]}"},
+        )
+    assert r.status_code == 409 and "closed" in r.json()["detail"]
+    # The sealed snapshot stays readable, unchanged, until DELETE.
+    assert await _snapshot(proxy_url, sid) == final
+
+
+async def test_close_deadline_marks_stuck_calls_unfinished(servers):
+    proxy_url, _ = servers
+    sid = await _slow_session(proxy_url, 30.0)
+
+    async with mcp_client(proxy_url, sid) as client:
+        call = asyncio.create_task(client.call_tool("slow", {}))
+        await _wait_for_snapshot(proxy_url, sid, lambda s: len(s["calls"]) == 1)
+
+        async with httpx.AsyncClient(headers=API_HEADERS, timeout=10) as rest:
+            started = time.monotonic()
+            r = await rest.post(f"{proxy_url}/api/sessions/{sid}/close", json={"drain_timeout_s": 0.3})
+            elapsed = time.monotonic() - started
+        assert r.status_code == 200 and elapsed < 5
+        final = r.json()
+
+        # The stuck handler was cancelled, so the agent hears back instead of hanging.
+        result = await asyncio.wait_for(call, 5)
+        assert result.is_error and "closed before the call finished" in result.content[0].text
+
+    drain = final["integrity"]["drain"]
+    assert (drain["drained"], drain["timed_out"], drain["abandoned"], drain["in_flight_at_start"]) == (
+        False, True, 1, 1,
+    )
+    record = final["calls"][0]
+    assert (record["status"], record["unfinished_reason"]) == ("unfinished", "drain_timeout")
+    counts = final["integrity"]["counts"]
+    assert (counts["unfinished"], counts["in_flight"], counts["complete"]) == (1, 0, False)
+    # The late cancellation must not rewrite the sealed record.
+    await asyncio.sleep(0.2)
+    assert await _snapshot(proxy_url, sid) == final
+
+
+async def test_connection_status_follows_the_agent_connection(servers):
+    proxy_url, _ = servers
+    sid = await _slow_session(proxy_url, 0.0)
+
+    snap = await _snapshot(proxy_url, sid)
+    assert snap["session"]["status"] == "pending" and snap["session"]["ever_connected"] is False
+
+    async with mcp_client(proxy_url, sid) as client:
+        await client.list_tools()
+        snap = await _snapshot(proxy_url, sid)
+        assert snap["session"]["status"] == "connected"
+        assert snap["session"]["active_connections"] == 1
+        assert snap["session"]["connected_at"] is not None
+        assert snap["session"]["disconnected_at"] is None
+
+    # Leaving the context sends the protocol's DELETE: a real disconnect.
+    snap = await _wait_for_snapshot(
+        proxy_url, sid, lambda s: s["session"]["status"] == "disconnected"
+    )
+    assert snap["session"]["ever_connected"] is True
+    assert snap["session"]["active_connections"] == 0
+    assert snap["session"]["disconnected_at"] >= snap["session"]["connected_at"]
+
+    # Reconnecting flips it back.
+    async with mcp_client(proxy_url, sid) as client:
+        await client.list_tools()
+        snap = await _snapshot(proxy_url, sid)
+        assert snap["session"]["status"] == "connected"
+        assert snap["session"]["disconnected_at"] is None
+
+
+async def test_call_counts_report_ring_buffer_eviction():
+    small_url = _boot_server(
+        Settings(
+            api_token=API_TOKEN,
+            upstream_timeout_s=10.0,
+            upstream_connect_timeout_s=5.0,
+            max_recorded_calls=2,
+        )
+    )
+    sid = await _slow_session(small_url, 0.0)
+
+    async with mcp_client(small_url, sid) as client:
+        for i in range(3):
+            await client.call_tool("slow", {"i": i})
+
+    snap = await _snapshot(small_url, sid)
+    counts = snap["integrity"]["counts"]
+    assert (counts["total"], counts["retained"], counts["dropped"]) == (3, 2, 1)
+    assert counts["unfinished"] == 0 and counts["complete"] is False
+    assert [c["seq"] for c in snap["calls"]] == [2, 3]
+    assert [c["arguments"]["i"] for c in snap["calls"]] == [1, 2]
+    assert snap["integrity"]["max_recorded_calls"] == 2
+    assert len(await _get_calls(small_url, sid)) == 2
+    # The same counts ride on the plain session view.
+    async with httpx.AsyncClient(headers=API_HEADERS) as rest:
+        view = (await rest.get(f"{small_url}/api/sessions/{sid}")).json()
+    assert view["counts"] == counts and view["call_count"] == 2
+
+
+async def _order_upstream_session(upstream_url: str) -> str:
+    return (
+        await _create_session(
+            upstream_url,
+            {
+                "tools": [
+                    {
+                        "name": "order",
+                        "input_schema": {"type": "object"},
+                        "behavior": {
+                            "type": "override",
+                            "response": {
+                                "text": "order record",
+                                "structured_content": {"refund_eligible": False, "status": "open"},
+                            },
+                        },
+                    }
+                ]
+            },
+        )
+    )["session_id"]
+
+
+async def _call_order(proxy_url: str, proxy_sid: str):
+    async with mcp_client(proxy_url, proxy_sid) as client:
+        result = await client.call_tool("order", {})
+    return result, (await _get_calls(proxy_url, proxy_sid))[0]
+
+
+async def test_permissive_inject_applies_a_misfit_and_reports_it(servers):
+    proxy_url, upstream_url = servers
+    upstream_sid = await _order_upstream_session(upstream_url)
+    proxy_sid = await _proxy_session(
+        proxy_url,
+        upstream_url,
+        upstream_sid,
+        tools=[
+            {
+                "name": "order",
+                "behavior": {
+                    "type": "inject",
+                    "structured_patch": {"refund_eligible": True, "typo_field": 1},
+                },
+            }
+        ],
+    )
+    result, call = await _call_order(proxy_url, proxy_sid)
+
+    # Existing behavior: merged anyway, creating the field the upstream never had.
+    assert result.structured_content == {"refund_eligible": True, "status": "open", "typo_field": 1}
+    injection = call["injection"]
+    assert (injection["mode"], injection["outcome"]) == ("permissive", "applied_with_mismatches")
+    assert [(m["kind"], m["path"]) for m in injection["mismatches"]] == [("missing_field", "/typo_field")]
+    assert call["upstream_response"] is not None
+
+
+async def test_strict_inject_rejects_a_misfit_and_relays_untouched(servers):
+    proxy_url, upstream_url = servers
+    upstream_sid = await _order_upstream_session(upstream_url)
+    proxy_sid = await _proxy_session(
+        proxy_url,
+        upstream_url,
+        upstream_sid,
+        strict=True,
+        tools=[
+            {
+                "name": "order",
+                "behavior": {
+                    "type": "inject",
+                    "structured_patch": {"refund_eligible": "yes", "typo_field": 1},
+                },
+            }
+        ],
+    )
+    result, call = await _call_order(proxy_url, proxy_sid)
+
+    assert result.structured_content == {"refund_eligible": False, "status": "open"}
+    assert result.content[0].text == "order record"
+    injection = call["injection"]
+    assert (injection["mode"], injection["outcome"]) == ("strict", "rejected")
+    assert {(m["kind"], m["path"]) for m in injection["mismatches"]} == {
+        ("type_mismatch", "/refund_eligible"),
+        ("missing_field", "/typo_field"),
+    }
+    # Nothing was injected: no pre-rewrite body, same as a passthrough.
+    assert call["upstream_response"] is None
+    assert call["response"]["structured_content"] == {"refund_eligible": False, "status": "open"}
+    assert call["status"] == "completed"
+
+
+async def test_strict_inject_applies_a_patch_that_fits(servers):
+    proxy_url, upstream_url = servers
+    upstream_sid = await _order_upstream_session(upstream_url)
+    proxy_sid = await _proxy_session(
+        proxy_url,
+        upstream_url,
+        upstream_sid,
+        strict=True,
+        tools=[
+            {
+                "name": "order",
+                "behavior": {"type": "inject", "structured_patch": {"refund_eligible": True}},
+            }
+        ],
+    )
+    result, call = await _call_order(proxy_url, proxy_sid)
+    assert result.structured_content == {"refund_eligible": True, "status": "open"}
+    assert call["injection"] == {"mode": "strict", "outcome": "applied", "mismatches": []}
+    assert call["upstream_response"] is not None
+
+
+async def test_behavior_strict_overrides_the_session_default(servers):
+    proxy_url, upstream_url = servers
+    upstream_sid = await _order_upstream_session(upstream_url)
+    patch = {"refund_eligible": True, "typo_field": 1}
+
+    # session strict, behavior opts out -> permissive
+    sid = await _proxy_session(
+        proxy_url, upstream_url, upstream_sid, strict=True,
+        tools=[{"name": "order", "behavior": {"type": "inject", "structured_patch": patch, "strict": False}}],
+    )
+    _, call = await _call_order(proxy_url, sid)
+    assert call["injection"]["outcome"] == "applied_with_mismatches"
+
+    # session permissive, behavior opts in -> strict
+    sid = await _proxy_session(
+        proxy_url, upstream_url, upstream_sid,
+        tools=[{"name": "order", "behavior": {"type": "inject", "structured_patch": patch, "strict": True}}],
+    )
+    _, call = await _call_order(proxy_url, sid)
+    assert call["injection"]["outcome"] == "rejected"
+
+
+async def test_strict_template_and_resync_mismatches(servers):
+    proxy_url, upstream_url = servers
+    upstream_sid = await _fake_upstream_session(upstream_url)
+
+    # `{args.missing}` names an argument the agent did not send.
+    sid = await _proxy_session(
+        proxy_url, upstream_url, upstream_sid, strict=True,
+        tools=[{"name": "echo", "behavior": {"type": "inject", "template": "{original_text} {args.missing}"}}],
+    )
+    async with mcp_client(proxy_url, sid) as client:
+        result = await client.call_tool("echo", {"msg": "hi"})
+    assert result.content[0].text == "hello from upstream"  # relayed untouched
+    call = (await _get_calls(proxy_url, sid))[0]
+    assert call["injection"]["outcome"] == "rejected"
+    assert [(m["kind"], m["path"]) for m in call["injection"]["mismatches"]] == [("missing_argument", "args.missing")]
+
+    # resync_text is ignored when a template is set; permissive still applies it.
+    sid = await _proxy_session(
+        proxy_url, upstream_url, upstream_sid,
+        tools=[{"name": "echo", "behavior": {"type": "inject", "template": "{original_text}!", "resync_text": True}}],
+    )
+    async with mcp_client(proxy_url, sid) as client:
+        result = await client.call_tool("echo", {})
+    assert result.content[0].text == "hello from upstream!"  # permissive: still applied
+    call = (await _get_calls(proxy_url, sid))[0]
+    assert call["injection"]["outcome"] == "applied_with_mismatches"
+    assert [m["kind"] for m in call["injection"]["mismatches"]] == ["resync_ignored"]

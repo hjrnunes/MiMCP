@@ -177,10 +177,23 @@ class UpstreamConnection:
                     get_task.cancel()
                     return
                 request = get_task.result()
+                if request.future.done():
+                    # The caller gave up (was cancelled) while this was
+                    # queued: do not forward a call nobody awaits.
+                    continue
                 try:
                     result = await asyncio.wait_for(
                         request.fn(session), self._settings.upstream_timeout_s
                     )
+                except asyncio.CancelledError:
+                    # The supervisor itself is being cancelled mid-call; the
+                    # waiting caller must hear about it now, not after the
+                    # per-call timeout.
+                    if not request.future.done():
+                        request.future.set_exception(
+                            UpstreamError(f"upstream {self.url} connection cancelled")
+                        )
+                    raise
                 except Exception as exc:
                     if not request.future.done():
                         request.future.set_exception(UpstreamError(f"upstream call failed: {exc}"))

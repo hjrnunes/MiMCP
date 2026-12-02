@@ -79,25 +79,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Mount the MCP Streamable HTTP endpoint behind the session-token gate.
     # The session manager is a plain ASGI callable that ignores sub-path
     # routing, so a POST to /mcp lands here.
+    async def reject(send, status: int, detail: str) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send(
+            {"type": "http.response.body", "body": json.dumps({"detail": detail}).encode()}
+        )
+
     async def mcp_asgi(scope, receive, send):
         if scope["type"] == "http":
-            token = _token_from_scope(scope)
-            if registry.get_by_token(token) is None:
-                body = json.dumps(
-                    {
-                        "detail": "missing or unknown session token; connect with "
-                        "'Authorization: Bearer <token>' or 'X-MiMCP-Session: <token>' "
-                        "from a session created via POST /api/sessions"
-                    }
-                ).encode()
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 401,
-                        "headers": [(b"content-type", b"application/json")],
-                    }
+            state = registry.get_by_token(_token_from_scope(scope))
+            if state is None:
+                await reject(
+                    send,
+                    401,
+                    "missing or unknown session token; connect with "
+                    "'Authorization: Bearer <token>' or 'X-MiMCP-Session: <token>' "
+                    "from a session created via POST /api/sessions",
                 )
-                await send({"type": "http.response.body", "body": body})
+                return
+            if state.lifecycle == "closed":
+                # Sealed: nothing may enter, not even a tools/list. While only
+                # "closing", the agent keeps its connection (so a call that is
+                # draining can still be followed up by the client's own
+                # tools/list) and the tool-call handler refuses new calls.
+                state.note_refused()
+                await reject(send, 409, "session is closed; requests are refused")
                 return
         await mcp.session_manager.handle_request(scope, receive, send)
 

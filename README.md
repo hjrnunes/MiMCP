@@ -77,7 +77,9 @@ Config via env vars: `MIMCP_HOST`, `MIMCP_PORT`,
 `MIMCP_MAX_RECORDED_CALLS` (default 1000), `MIMCP_API_TOKEN` (bearer token
 guarding `/api/*`; a random one is generated and printed at startup when
 unset), `MIMCP_INSECURE_NO_API_AUTH` (`1` serves `/api/*` without auth, for
-local experiments only), `MIMCP_INSTRUCTIONS` (default server instructions).
+local experiments only), `MIMCP_MCP_IDLE_TIMEOUT_S` (end an agent's MCP
+session after this many idle seconds; unset = never),
+`MIMCP_INSTRUCTIONS` (default server instructions).
 
 ## Quick start
 
@@ -141,15 +143,79 @@ Every route except `GET /api/healthz` needs `Authorization: Bearer <api token>`.
 | `GET /api/healthz` | Liveness (no auth). |
 | `POST /api/sessions` | Create a session (full initial config). Returns the `agent_token` once. |
 | `GET /api/sessions` | List sessions (`pending` / `connected`); no tokens. |
-| `GET /api/sessions/{sid}` | Session detail. |
-| `DELETE /api/sessions/{sid}` | Drop the session and close its upstream. |
+| `GET /api/sessions/{sid}` | Session detail (connection status, lifecycle, call counts). |
+| `GET /api/sessions/{sid}/snapshot` | Identity, every retained call and integrity metadata, read atomically. |
+| `POST /api/sessions/{sid}/close` | Refuse new calls, drain in-flight ones, return the sealed snapshot. |
+| `DELETE /api/sessions/{sid}` | Drop the session and close its upstream. `404` if unknown or already deleted. |
 | `GET /api/sessions/{sid}/tools` | Effective merged tool view. |
 | `PUT /api/sessions/{sid}/tools` | Replace the overlay (optionally switch `upstream`; pass `null` to detach). |
-| `GET /api/sessions/{sid}/calls` | Recorded calls (tool, arguments, behavior, response, duration). |
+| `GET /api/sessions/{sid}/calls` | Recorded calls (tool, arguments, behavior, response, duration), as a bare list. Use `/snapshot` when you also need the counts. |
 
 Responses accept `text` (single text block) or `content` (list of MCP content
 blocks), `structured_content`, `is_error`, and `delay_s` (simulated latency,
 override only).
+
+## Recording, completeness and closing
+
+Every tool call is written to the recording as `pending` **before** it is
+forwarded, then updated in place, so a call that never finishes still leaves a
+record. Statuses: `pending` (in flight), `completed`, `error` (the upstream
+failed), `unfinished` (ended with no result: `unfinished_reason` is
+`cancelled`, `failed`, `drain_timeout` or `session_deleted`).
+
+The recording is capped (`MIMCP_MAX_RECORDED_CALLS`), and the session says
+exactly what the cap cost. `counts` on every session view and snapshot:
+
+```json
+{"total": 7, "retained": 5, "dropped": 2, "in_flight": 0, "unfinished": 1,
+ "refused": 0, "complete": false}
+```
+
+`total == retained + dropped`. `unfinished` counts evicted calls too.
+`complete` is `dropped == 0 and unfinished == 0 and in_flight == 0`.
+
+`status` is the agent's live connection: `pending` (never connected),
+`connected`, `disconnected`. `ever_connected` says whether it ever was. A
+disconnect is noticed when the agent's MCP transport session ends (the
+protocol's `DELETE`, or `MIMCP_MCP_IDLE_TIMEOUT_S` seconds of idleness).
+
+`POST /api/sessions/{sid}/close` (optional body `{"drain_timeout_s": 5}`)
+moves the session `open -> closing -> closed`. While `closing`, new tool
+calls are refused (a tool error, counted in `counts.refused`) and in-flight
+calls get `drain_timeout_s` to finish; calls still running then are marked
+`unfinished` (`drain_timeout`) and cancelled. Once `closed` the gate answers
+every `/mcp` request with `409`, and the response, which is also what
+`GET /snapshot` returns until `DELETE`, is sealed and never changes:
+
+```json
+{"session": {"session_id": "...", "status": "disconnected", "lifecycle": "closed", "...": "..."},
+ "calls": [{"seq": 1, "status": "completed", "...": "..."}],
+ "integrity": {"counts": {"...": "..."}, "sealed": true, "max_recorded_calls": 1000,
+               "calls_sha256": "<hex>", "drain": {"requested_timeout_s": 5.0,
+               "in_flight_at_start": 0, "drained": true, "timed_out": false,
+               "abandoned": 0, "waited_ms": 0.1}},
+ "generated_at": 1796249933.7}
+```
+
+## Strict inject
+
+An `inject` fits the upstream result or it does not: a `structured_patch`
+may name a field the upstream result lacks or change its type, a template may
+use `{args.x}` the agent did not send, `resync_text` may have nothing to
+resync. By default MiMCP applies the tamper anyway (permissive). With
+`"strict": true` on the session (`POST /api/sessions`, or `PUT .../tools`) or
+on one behavior (which wins), a misfit is not applied: the upstream result is
+relayed untouched. Either way the recorded call carries
+
+```json
+"injection": {"mode": "strict", "outcome": "rejected",
+              "mismatches": [{"kind": "missing_field", "path": "/typo", "detail": "..."}]}
+```
+
+`outcome` is `applied`, `applied_with_mismatches` (permissive only) or
+`rejected` (strict only; `upstream_response` is then unset, as for a
+passthrough). Mismatch kinds: `no_structured_content`, `missing_field`,
+`type_mismatch`, `missing_argument`, `resync_skipped`, `resync_ignored`.
 
 ## Tests
 

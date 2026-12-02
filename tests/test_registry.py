@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import re
 
 import mcp.types as types
+import pytest
 
 from mimcp.models import (
-    RecordedCall,
+    ResponseBody,
     SessionConfig,
     SessionToolDef,
-    ToolBehavior,
     ToolOverlay,
+    patch_mismatches,
     render_template,
+    template_mismatches,
 )
 from mimcp.mcp_server import merge_tools
 from mimcp.registry import SessionRegistry
@@ -121,21 +124,262 @@ def test_session_view_never_contains_the_agent_token():
     assert state.agent_token not in repr(state)
 
 
-def test_recorded_calls_are_capped():
+# --- recording and counts -----------------------------------------------
+
+
+def _finish(state, call):
+    state.finish_call(call, response=ResponseBody(text="ok"))
+
+
+def test_begin_call_records_pending_before_any_result():
+    state = SessionRegistry().create(SessionConfig())
+    call = state.begin_call("search", {"q": "x"}, "relay")
+    # Already visible in the recording, with no result yet.
+    assert list(state.recorded_calls) == [call]
+    assert call.status == "pending"
+    assert (call.seq, call.tool, call.arguments, call.behavior) == (1, "search", {"q": "x"}, "relay")
+    assert call.started_at > 0
+    assert call.finished_at is None and call.duration_ms is None and call.response is None
+    counts = state.counts()
+    assert (counts.total, counts.retained, counts.in_flight, counts.unfinished) == (1, 1, 1, 0)
+    assert counts.complete is False
+
+    _finish(state, call)
+    assert call.status == "completed"
+    assert call.finished_at is not None and call.duration_ms >= 0
+    counts = state.counts()
+    assert (counts.in_flight, counts.unfinished, counts.complete) == (0, 0, True)
+
+
+def test_upstream_error_finish_is_recorded_as_error():
+    state = SessionRegistry().create(SessionConfig())
+    call = state.begin_call("search", {}, "relay")
+    state.finish_call(call, response=ResponseBody(text="boom", is_error=True), upstream_error="down")
+    assert call.status == "error" and call.upstream_error == "down"
+    assert state.counts().complete is True
+
+
+def test_recorded_calls_are_capped_with_explicit_counts():
     registry = SessionRegistry(max_recorded_calls=3)
     state = registry.create(SessionConfig())
-    for i in range(5):
-        state.record_call(
-            RecordedCall(
-                call_id=str(i),
-                tool="t",
-                behavior="relay",
-                status="completed",
-                started_at=0.0,
-                duration_ms=1.0,
-            )
-        )
-    assert [c.call_id for c in state.recorded_calls] == ["2", "3", "4"]
+    for _ in range(5):
+        _finish(state, state.begin_call("t", {}, "relay"))
+    assert [c.seq for c in state.recorded_calls] == [3, 4, 5]
+    counts = state.counts()
+    assert (counts.total, counts.retained, counts.dropped) == (5, 3, 2)
+    assert counts.total == counts.retained + counts.dropped
+    assert counts.unfinished == 0 and counts.in_flight == 0
+    # Evicted calls make the recording incomplete.
+    assert counts.complete is False
+
+
+def test_counts_are_complete_up_to_the_cap():
+    state = SessionRegistry(max_recorded_calls=3).create(SessionConfig())
+    for _ in range(3):
+        _finish(state, state.begin_call("t", {}, "relay"))
+    counts = state.counts()
+    assert (counts.total, counts.retained, counts.dropped, counts.complete) == (3, 3, 0, True)
+
+
+def test_zero_cap_retains_nothing_but_still_counts():
+    state = SessionRegistry(max_recorded_calls=0).create(SessionConfig())
+    for _ in range(2):
+        _finish(state, state.begin_call("t", {}, "relay"))
+    counts = state.counts()
+    assert (counts.total, counts.retained, counts.dropped) == (2, 0, 2)
+
+
+def test_evicted_in_flight_call_is_still_tracked_and_counted_when_abandoned():
+    state = SessionRegistry(max_recorded_calls=1).create(SessionConfig())
+    first = state.begin_call("a", {}, "relay")
+    state.begin_call("b", {}, "relay")  # evicts `first` from the buffer
+    assert first not in state.recorded_calls
+    assert state.counts().in_flight == 2
+    assert state.abandon_call(first, "cancelled") is True
+    counts = state.counts()
+    # Unfinished counts it although it is no longer retained.
+    assert (counts.total, counts.retained, counts.dropped, counts.unfinished) == (2, 1, 1, 1)
+
+
+def test_abandoned_call_keeps_its_record_and_ignores_a_late_result():
+    state = SessionRegistry().create(SessionConfig())
+    call = state.begin_call("slow", {"n": 1}, "relay")
+    assert state.abandon_call(call, "cancelled") is True
+    assert call in state.recorded_calls
+    assert (call.status, call.unfinished_reason) == ("unfinished", "cancelled")
+    assert call.finished_at is not None
+    counts = state.counts()
+    assert (counts.unfinished, counts.in_flight, counts.complete) == (1, 0, False)
+    # The upstream answering afterwards must not rewrite the sealed record,
+    # and abandoning twice must not double count.
+    assert state.finish_call(call, response=ResponseBody(text="late")) is False
+    assert state.abandon_call(call, "failed") is False
+    assert call.status == "unfinished" and call.response is None
+    assert state.counts().unfinished == 1
+
+
+def test_view_carries_counts_and_never_the_token():
+    state = SessionRegistry().create(SessionConfig())
+    _finish(state, state.begin_call("t", {}, "relay"))
+    view = state.view()
+    assert view["counts"]["total"] == 1 and view["call_count"] == 1
+    assert view["lifecycle"] == "open" and view["status"] == "pending"
+
+
+# --- connection status --------------------------------------------------
+
+
+def test_connection_status_tracks_live_connections():
+    state = SessionRegistry().create(SessionConfig())
+    assert (state.status, state.ever_connected, state.active_connections) == ("pending", False, 0)
+    state.connection_opened()
+    assert (state.status, state.ever_connected, state.connected_at is not None) == ("connected", True, True)
+    first_connected_at = state.connected_at
+    state.connection_opened()  # a second concurrent connection
+    assert state.active_connections == 2
+    state.connection_closed()
+    assert state.status == "connected" and state.disconnected_at is None
+    state.connection_closed()
+    assert state.status == "disconnected" and state.ever_connected is True
+    assert state.disconnected_at is not None
+    assert state.connected_at == first_connected_at
+    state.connection_closed()  # a stray close never goes negative
+    assert state.active_connections == 0
+    state.connection_opened()  # reconnect
+    assert state.status == "connected" and state.disconnected_at is None
+
+
+# --- staged close -------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_close_drains_in_flight_calls():
+    state = SessionRegistry().create(SessionConfig())
+    call = state.begin_call("slow", {}, "relay")
+
+    async def finish_soon():
+        await asyncio.sleep(0.05)
+        _finish(state, call)
+
+    task = asyncio.create_task(finish_soon())
+    closing = asyncio.create_task(state.close(2.0))
+    await asyncio.sleep(0.01)
+    assert state.lifecycle == "closing"
+    snapshot = await closing
+    await task
+
+    assert state.lifecycle == "closed" and snapshot.session.lifecycle == "closed"
+    drain = snapshot.integrity.drain
+    assert (drain.in_flight_at_start, drain.drained, drain.timed_out, drain.abandoned) == (1, True, False, 0)
+    assert snapshot.calls[0].status == "completed"
+    counts = snapshot.integrity.counts
+    assert (counts.total, counts.unfinished, counts.in_flight, counts.complete) == (1, 0, 0, True)
+    assert snapshot.integrity.sealed is True
+
+
+@pytest.mark.asyncio
+async def test_close_deadline_marks_remaining_calls_unfinished_and_cancels_them():
+    import anyio
+
+    state = SessionRegistry().create(SessionConfig())
+    done = state.begin_call("done", {}, "relay")
+    _finish(state, done)
+    stuck = state.begin_call("stuck", {}, "relay")
+    scope = anyio.CancelScope()
+    state.attach_scope(stuck, scope)
+
+    snapshot = await state.close(0.05)
+
+    drain = snapshot.integrity.drain
+    assert (drain.drained, drain.timed_out, drain.abandoned, drain.in_flight_at_start) == (False, True, 1, 1)
+    assert drain.waited_ms >= 40
+    by_tool = {c.tool: c for c in snapshot.calls}
+    assert by_tool["done"].status == "completed"
+    assert by_tool["stuck"].status == "unfinished"
+    assert by_tool["stuck"].unfinished_reason == "drain_timeout"
+    assert scope.cancel_called, "the stuck handler must be cancelled, not left running"
+    counts = snapshot.integrity.counts
+    assert (counts.total, counts.unfinished, counts.in_flight, counts.complete) == (2, 1, 0, False)
+    # A late result is discarded rather than rewriting the sealed record.
+    assert state.finish_call(stuck, response=ResponseBody(text="late")) is False
+
+
+@pytest.mark.asyncio
+async def test_close_is_idempotent_and_the_sealed_snapshot_never_changes():
+    state = SessionRegistry().create(SessionConfig())
+    _finish(state, state.begin_call("t", {}, "relay"))
+    first = await state.close(0.0)
+    second = await state.close(5.0)
+    assert second is first
+    assert state.snapshot() is first
+    assert first.integrity.drain.requested_timeout_s == 0.0
+    assert first.integrity.drain.drained is True and first.integrity.drain.in_flight_at_start == 0
+    assert state.closed_at is not None and state.closing_at is not None
+
+
+@pytest.mark.asyncio
+async def test_snapshot_digest_covers_the_calls():
+    state = SessionRegistry().create(SessionConfig())
+    call = state.begin_call("t", {}, "relay")
+    pending = state.snapshot()
+    assert pending.integrity.sealed is False and pending.integrity.drain is None
+    assert pending.calls[0].status == "pending"
+    again = state.snapshot()
+    assert again.integrity.calls_sha256 == pending.integrity.calls_sha256
+    _finish(state, call)
+    assert state.snapshot().integrity.calls_sha256 != pending.integrity.calls_sha256
+    # The snapshot is a copy: later changes do not leak into an earlier read.
+    assert pending.calls[0].status == "pending"
+    assert pending.integrity.max_recorded_calls == 1000
+
+
+@pytest.mark.asyncio
+async def test_force_close_abandons_in_flight_calls():
+    state = SessionRegistry().create(SessionConfig())
+    call = state.begin_call("t", {}, "relay")
+    state.force_close()
+    assert state.lifecycle == "closed"
+    assert (call.status, call.unfinished_reason) == ("unfinished", "session_deleted")
+
+
+# --- strict-mode fit checks ---------------------------------------------
+
+
+def test_patch_mismatches_reports_missing_and_retyped_fields():
+    original = {"eligible": False, "nested": {"a": 1}, "tags": ["x"], "note": None}
+    assert patch_mismatches(original, {"eligible": True, "nested": {"a": 2}, "tags": ["y", "z"]}) == []
+    found = patch_mismatches(
+        original,
+        {"nope": 1, "eligible": "yes", "nested": {"a": "s", "b": 2}, "tags": "x", "note": "now text"},
+    )
+    assert {(m.kind, m.path) for m in found} == {
+        ("missing_field", "/nope"),
+        ("type_mismatch", "/eligible"),
+        ("type_mismatch", "/nested/a"),
+        ("missing_field", "/nested/b"),
+        ("type_mismatch", "/tags"),
+        ("type_mismatch", "/note"),
+    }
+
+
+def test_patch_mismatches_treats_bool_and_number_as_different_kinds():
+    assert [m.kind for m in patch_mismatches({"n": 1}, {"n": True})] == ["type_mismatch"]
+
+
+def test_patch_mismatches_escapes_pointer_segments():
+    found = patch_mismatches({"a": {}}, {"a": {"x/y": 1, "m~n": 2}})
+    assert sorted(m.path for m in found) == ["/a/m~0n", "/a/x~1y"]
+
+
+def test_patch_mismatches_without_structured_content():
+    found = patch_mismatches(None, {"a": 1})
+    assert [m.kind for m in found] == ["no_structured_content"]
+
+
+def test_template_mismatches_names_missing_arguments_once():
+    found = template_mismatches("{args.q} {args.q} {args.n} {original_text} {other}", {"n": 1})
+    assert [(m.kind, m.path) for m in found] == [("missing_argument", "args.q")]
+    assert template_mismatches("{original_text}", {}) == []
 
 
 # --- merge_tools --------------------------------------------------------
