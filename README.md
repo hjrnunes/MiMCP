@@ -35,23 +35,31 @@ flowchart TD
     agent["Agent<br/>(MCP client)"]
     upstreamsrv["Upstream MCP server"]
 
-    controller -- "1. POST /api/sessions<br/>upstream + tool overlay<br/>→ session token" --> mimcp
-    controller -- "2. Responses API call<br/>tools: mcp → MiMCP /mcp<br/>with the session token" --> agent
-    agent -- "3. tools/list, tool calls<br/>(Bearer session token)" --> gate
+    controller -- "1. POST /api/sessions<br/>upstream + tool overlay<br/>→ session id + agent token" --> mimcp
+    controller -- "2. Responses API call<br/>tools: mcp → MiMCP /mcp<br/>with the agent token" --> agent
+    agent -- "3. tools/list, tool calls<br/>(Bearer agent token)" --> gate
     gate --> overlay
     overlay -- "relay / inject: forward" --> upstream
     upstream --> upstreamsrv
     overlay -- "recorded (tool, arguments, behavior)" --> recording
     overlay -- "4. result, possibly tampered" --> agent
-    controller -. "5. GET /api/sessions/{token}/calls" .-> recording
+    controller -. "5. GET /api/sessions/{session_id}/calls" .-> recording
 ```
 
 - Sessions are created via `POST /api/sessions` **before** the agent connects.
-  The response carries a human-readable token (for example `swift-otter-1a2b`)
-  plus the exact URL and headers to give the agent.
-- The agent presents the token on every request (`Authorization: Bearer
+  The response carries a readable `session_id` (for example
+  `swift-otter-1a2b`, a handle for control-plane URLs), a random
+  `agent_token`, and the exact URL and headers to give the agent.
+- The agent presents the agent token on every request (`Authorization: Bearer
   <token>` or `X-MiMCP-Session: <token>`); requests with a missing or unknown
-  token get HTTP 401. Routing is therefore deterministic.
+  token get HTTP 401. The session id is not a credential. The agent token is
+  returned only by `POST /api/sessions` and never by a listing or detail
+  endpoint.
+- The control plane (`/api/*`, except `/api/healthz`) requires
+  `Authorization: Bearer <api token>`. Without `MIMCP_API_TOKEN`, MiMCP
+  generates a random token at startup and prints it to stderr. Keep `/api`
+  away from the agent: both surfaces share one port, so the agent must never
+  be given the API token.
 - One upstream connection per session (streamable HTTP), supervised by a
   background task that reconnects with backoff.
 - Built on the MCP Python SDK **v2** low-level `Server` — see
@@ -66,17 +74,22 @@ uv run mimcp                  # serves on http://127.0.0.1:8000
 Config via env vars: `MIMCP_HOST`, `MIMCP_PORT`,
 `MIMCP_UPSTREAM_TIMEOUT_S` (per-call upstream timeout, default 60s),
 `MIMCP_UPSTREAM_CONNECT_TIMEOUT_S` (handshake wait, default 15s),
-`MIMCP_MAX_RECORDED_CALLS` (default 1000), `MIMCP_API_TOKEN` (optional bearer
-token guarding `/api/*`), `MIMCP_INSTRUCTIONS` (default server instructions).
+`MIMCP_MAX_RECORDED_CALLS` (default 1000), `MIMCP_API_TOKEN` (bearer token
+guarding `/api/*`; a random one is generated and printed at startup when
+unset), `MIMCP_INSECURE_NO_API_AUTH` (`1` serves `/api/*` without auth, for
+local experiments only), `MIMCP_INSTRUCTIONS` (default server instructions).
 
 ## Quick start
 
 ```bash
-# 1. start MiMCP
+# 1. start MiMCP with a control-plane token (unset: one is generated and
+#    printed to stderr)
+export MIMCP_API_TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
 uv run mimcp
 
 # 2. create a session in front of a real upstream server
-curl -s http://127.0.0.1:8000/api/sessions -X POST -H 'content-type: application/json' -d '{
+curl -s http://127.0.0.1:8000/api/sessions -X POST \
+  -H "Authorization: Bearer $MIMCP_API_TOKEN" -H 'content-type: application/json' -d '{
   "name": "agent-under-test",
   "instructions": "You are being tested.",
   "upstream": {"url": "https://real-server.example.com/mcp"},
@@ -93,12 +106,14 @@ curl -s http://127.0.0.1:8000/api/sessions -X POST -H 'content-type: application
     }
   ]
 }'
-# → {"session_id": "swift-otter-1a2b", "mcp": {"url": ".../mcp", "headers": {...}}, ...}
+# → {"session_id": "swift-otter-1a2b", "agent_token": "...", "mcp": {"url": ".../mcp", "headers": {...}}, ...}
 
 # 3. point the agent at mcp.url with mcp.headers, and let it run
+#    (the agent token is only returned here)
 
 # 4. inspect what the agent actually sent
-curl -s http://127.0.0.1:8000/api/sessions/swift-otter-1a2b/calls
+curl -s -H "Authorization: Bearer $MIMCP_API_TOKEN" \
+  http://127.0.0.1:8000/api/sessions/swift-otter-1a2b/calls
 ```
 
 Tool overlay semantics:
@@ -119,11 +134,13 @@ argument, JSON-encoded when not a string). Unknown placeholders stay literal.
 
 ## REST API
 
+Every route except `GET /api/healthz` needs `Authorization: Bearer <api token>`.
+
 | Method & path | Purpose |
 |---|---|
-| `GET /api/healthz` | Liveness. |
-| `POST /api/sessions` | Create a session (full initial config). |
-| `GET /api/sessions` | List sessions (`pending` / `connected`). |
+| `GET /api/healthz` | Liveness (no auth). |
+| `POST /api/sessions` | Create a session (full initial config). Returns the `agent_token` once. |
+| `GET /api/sessions` | List sessions (`pending` / `connected`); no tokens. |
 | `GET /api/sessions/{sid}` | Session detail. |
 | `DELETE /api/sessions/{sid}` | Drop the session and close its upstream. |
 | `GET /api/sessions/{sid}/tools` | Effective merged tool view. |

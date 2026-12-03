@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
+import re
+
 import mcp.types as types
 
 from mimcp.models import (
@@ -46,15 +49,76 @@ def test_create_session_from_config():
     assert state.behavior_for("other").type == "relay"
 
 
-def test_tokens_are_unique_and_readable():
+def test_session_ids_are_unique_and_readable():
     registry = SessionRegistry()
-    tokens = {registry.create(SessionConfig()).session_id for _ in range(20)}
-    assert len(tokens) == 20
+    ids = {registry.create(SessionConfig()).session_id for _ in range(20)}
+    assert len(ids) == 20
     # adjective-animal-<hex>, e.g. swift-otter-1a2b
-    for token in tokens:
-        parts = token.rsplit("-", 1)
+    for session_id in ids:
+        parts = session_id.rsplit("-", 1)
         assert len(parts) == 2 and len(parts[1]) == 4
         assert parts[0].count("-") == 1
+
+
+def test_agent_tokens_are_random_and_distinct_from_session_ids():
+    registry = SessionRegistry()
+    states = [registry.create(SessionConfig()) for _ in range(200)]
+    tokens = [s.agent_token for s in states]
+    assert len(set(tokens)) == len(tokens)
+    for state in states:
+        assert state.agent_token != state.session_id
+        # Not derived from the session id (the old token was name + 4 hex).
+        assert state.session_id not in state.agent_token
+        assert state.agent_token not in state.session_id
+        # token_urlsafe(32) is 43 chars of base64url: >= 256 bits of entropy.
+        assert len(state.agent_token) >= 43
+        assert re.fullmatch(r"[A-Za-z0-9_-]+", state.agent_token)
+
+
+def test_agent_tokens_do_not_repeat_across_registries():
+    # Tokens must not be a function of the session counter or name, so two
+    # fresh registries creating their first session get different tokens.
+    first = SessionRegistry().create(SessionConfig(name="same")).agent_token
+    second = SessionRegistry().create(SessionConfig(name="same")).agent_token
+    assert first != second
+
+
+def test_get_by_token_resolves_only_the_agent_token():
+    registry = SessionRegistry()
+    a = registry.create(SessionConfig())
+    b = registry.create(SessionConfig())
+    assert registry.get_by_token(a.agent_token) is a
+    assert registry.get_by_token(b.agent_token) is b
+    # The session id is a handle, not a credential.
+    assert registry.get_by_token(a.session_id) is None
+    assert registry.get_by_token(a.agent_token[:-1]) is None
+    assert registry.get_by_token(a.agent_token + "x") is None
+    assert registry.get_by_token("") is None
+    assert registry.get_by_token(None) is None
+    registry.remove(a.session_id)
+    assert registry.get_by_token(a.agent_token) is None
+
+
+def test_get_by_token_compares_in_constant_time(monkeypatch):
+    registry = SessionRegistry()
+    states = [registry.create(SessionConfig()) for _ in range(3)]
+    compared: list[tuple[bytes, bytes]] = []
+    real = hmac.compare_digest
+
+    def spy(a, b):
+        compared.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr("mimcp.registry.hmac.compare_digest", spy)
+    # Matching the first session still compares against every session.
+    assert registry.get_by_token(states[0].agent_token) is states[0]
+    assert len(compared) == len(states)
+
+
+def test_session_view_never_contains_the_agent_token():
+    state = SessionRegistry().create(SessionConfig())
+    assert state.agent_token not in str(state.view())
+    assert state.agent_token not in repr(state)
 
 
 def test_recorded_calls_are_capped():

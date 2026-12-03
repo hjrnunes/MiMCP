@@ -1,12 +1,16 @@
 """In-memory session registry: token-keyed session states.
 
 Every session is created via the REST control plane before any agent
-connects. The session token doubles as the routing key the agent presents
-(Bearer credential or X-MiMCP-Session header) on every MCP request.
+connects. A session has two identifiers: `session_id`, a readable handle used
+in control-plane URLs and listings, and `agent_token`, a random secret the
+agent presents (Bearer credential or X-MiMCP-Session header) on every MCP
+request. The token is never derived from, or equal to, the session id.
 """
 
 from __future__ import annotations
 
+import hmac
+import secrets
 import time
 import uuid
 from collections import deque
@@ -30,6 +34,9 @@ if TYPE_CHECKING:
 
 _DEFAULT_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
 
+# 32 random bytes = 256 bits of entropy in the agent token.
+AGENT_TOKEN_BYTES = 32
+
 
 @dataclass
 class SessionState:
@@ -37,6 +44,7 @@ class SessionState:
 
     session_id: str
     name: str
+    agent_token: str = field(default="", repr=False)
     status: SessionStatus = "pending"
     instructions: str | None = None
     client_info: dict[str, Any] | None = None
@@ -88,7 +96,7 @@ class SessionState:
 
 
 class SessionRegistry:
-    """Holds all sessions; creates them with human-readable unique tokens."""
+    """Holds all sessions; each has a readable id and a random agent token."""
 
     def __init__(self, max_recorded_calls: int = 1000) -> None:
         self._sessions: dict[str, SessionState] = {}
@@ -99,11 +107,12 @@ class SessionRegistry:
     def create(self, config: SessionConfig) -> SessionState:
         """Create a session from a REST config; returns the pending state."""
         self._name_counter += 1
-        token = self._new_token()
+        session_id = self._new_session_id()
         has_overlay = bool(config.tools) or not config.passthrough
         state = SessionState(
-            session_id=token,
-            name=config.name or token,
+            session_id=session_id,
+            name=config.name or session_id,
+            agent_token=secrets.token_urlsafe(AGENT_TOKEN_BYTES),
             instructions=config.instructions,
             upstream_url=config.upstream.url if config.upstream else None,
             upstream_headers=dict(config.upstream.headers) if config.upstream else {},
@@ -114,17 +123,32 @@ class SessionRegistry:
             ),
             recorded_calls=deque(maxlen=self._max_recorded_calls),
         )
-        self._sessions[token] = state
+        self._sessions[session_id] = state
         return state
 
-    def _new_token(self) -> str:
+    def _new_session_id(self) -> str:
         while True:
-            token = f"{name_for_index(self._name_counter - 1)}-{uuid.uuid4().hex[:4]}"
-            if token not in self._sessions:
-                return token
+            session_id = f"{name_for_index(self._name_counter - 1)}-{uuid.uuid4().hex[:4]}"
+            if session_id not in self._sessions:
+                return session_id
 
     def get(self, session_id: str) -> SessionState | None:
         return self._sessions.get(session_id)
+
+    def get_by_token(self, token: str | None) -> SessionState | None:
+        """Resolve an agent token to its session, comparing in constant time.
+
+        Scans every session without an early exit so timing does not reveal
+        how much of a guessed token matched.
+        """
+        if not token:
+            return None
+        presented = token.encode()
+        match: SessionState | None = None
+        for state in self._sessions.values():
+            if hmac.compare_digest(state.agent_token.encode(), presented):
+                match = state
+        return match
 
     def remove(self, session_id: str) -> SessionState | None:
         return self._sessions.pop(session_id, None)

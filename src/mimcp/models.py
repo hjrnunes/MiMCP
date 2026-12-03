@@ -164,8 +164,13 @@ class SessionView(BaseModel):
 
 
 class CreatedSessionView(SessionView):
-    """POST /api/sessions response: the view plus the agent connection info."""
+    """POST /api/sessions response: the view plus the agent connection info.
 
+    This is the only response that carries the agent token; no other
+    endpoint returns it, so the controller must keep it from here.
+    """
+
+    agent_token: str
     mcp: McpTarget
 
 

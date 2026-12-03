@@ -4,7 +4,8 @@ Combines two surfaces in one process:
 
 * ``/mcp``  - MCP Streamable HTTP (stateful) for agents, gated on a valid
   session token (``Authorization: Bearer <token>`` or ``X-MiMCP-Session``)
-* ``/api/*`` - REST control plane
+* ``/api/*`` - REST control plane, bearer-token guarded (a random token is
+  generated at startup unless one is configured)
 
 The Streamable HTTP session manager and the upstream supervisor task group
 MUST run inside the app lifespan (otherwise the first request raises "Task
@@ -15,7 +16,9 @@ group in the FastAPI lifespan.
 from __future__ import annotations
 
 import json
+import secrets
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 
 import anyio
 from fastapi import FastAPI
@@ -43,6 +46,12 @@ def _token_from_scope(scope: dict) -> str | None:
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
 
+    # Fail closed: an agent that can reach /mcp must not also reach /api.
+    api_token_generated = False
+    if not settings.api_token and not settings.insecure_no_api_auth:
+        settings = replace(settings, api_token=secrets.token_urlsafe(32))
+        api_token_generated = True
+
     registry = SessionRegistry(max_recorded_calls=settings.max_recorded_calls)
     upstreams = UpstreamManager(settings)
     mcp = MiMCPServer(registry, upstreams, settings)
@@ -60,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # Expose components for tests / introspection.
     app.state.settings = settings
+    app.state.api_token_generated = api_token_generated
     app.state.registry = registry
     app.state.upstreams = upstreams
     app.state.mcp = mcp
@@ -72,7 +82,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def mcp_asgi(scope, receive, send):
         if scope["type"] == "http":
             token = _token_from_scope(scope)
-            if token is None or registry.get(token) is None:
+            if registry.get_by_token(token) is None:
                 body = json.dumps(
                     {
                         "detail": "missing or unknown session token; connect with "
