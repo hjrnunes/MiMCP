@@ -13,10 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
-import uuid
 from typing import Any
 
+import anyio
 import mcp.types as types
 from mcp.server.lowlevel import Server
 from mcp.server.lowlevel.server import ServerRequestContext
@@ -24,11 +23,14 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
 from .config import Settings
 from .models import (
-    RecordedCall,
+    InjectionReport,
+    Mismatch,
     ResponseBody,
     ToolBehavior,
     deep_merge,
+    patch_mismatches,
     render_template,
+    template_mismatches,
 )
 from .registry import SessionRegistry, SessionState
 from .upstream import UpstreamError, UpstreamManager
@@ -180,6 +182,7 @@ class MiMCPServer:
             app=self.server,
             stateless=False,
             json_response=False,
+            session_idle_timeout=settings.mcp_idle_timeout_s,
         )
 
     # --- initialize binding ----------------------------------------------
@@ -194,12 +197,27 @@ class MiMCPServer:
             return None
         return self.registry.get_by_token(token)
 
+    @staticmethod
+    def _track_connection(state: SessionState, session: Any) -> None:
+        """Count the agent connection and notice when it goes away.
+
+        The SDK unwinds a per-connection exit stack when the transport session
+        ends (client DELETE, idle timeout, crash), which is the only signal
+        for a real disconnect.
+        """
+        if getattr(session, "_mimcp_counted", False):
+            return
+        session._mimcp_counted = True
+        state.connection_opened()
+        stack = getattr(getattr(session, "_connection", None), "exit_stack", None)
+        if stack is not None:
+            stack.callback(state.connection_closed)
+
     async def _binding_middleware(self, ctx: Any, call_next: Any) -> Any:
         if ctx.method == "initialize":
             state = self._state_for(ctx)
             if state is not None:
-                state.status = "connected"
-                state.connected_at = time.time()
+                self._track_connection(state, ctx.session)
                 state.server_session = ctx.session
                 # Stash the token so later requests resolve even if the client
                 # stops sending the custom header.
@@ -245,36 +263,57 @@ class MiMCPServer:
         params: types.CallToolRequestParams,
     ) -> types.CallToolResult:
         state = self._touch_session(ctx)
+        if state.lifecycle != "open":
+            # Normally the /mcp gate refuses these first; this covers a request
+            # that was already past the gate when the close began.
+            state.note_refused()
+            return build_call_tool_result(
+                ResponseBody(
+                    text=f"[mimcp] session is {state.lifecycle}; call refused",
+                    is_error=True,
+                )
+            )
         arguments = dict(params.arguments or {})
         behavior = state.behavior_for(params.name)
-        started = time.time()
 
-        upstream_error: str | None = None
-        upstream_body: ResponseBody | None = None
-        try:
-            result, upstream_body = await self._execute(
-                state, params.name, arguments, behavior
+        # Record before forwarding: whatever happens next, the call has a
+        # record, and a cancellation can never escape without one.
+        call = state.begin_call(params.name, arguments, behavior.type)
+        with anyio.CancelScope() as scope:
+            state.attach_scope(call, scope)
+            try:
+                result, upstream_body, injection = await self._execute(
+                    state, params.name, arguments, behavior
+                )
+                state.finish_call(
+                    call,
+                    response=result_to_body(result),
+                    upstream_response=upstream_body,
+                    injection=injection,
+                )
+            except UpstreamError as exc:
+                result = build_call_tool_result(
+                    ResponseBody(text=f"[mimcp] upstream error: {exc}", is_error=True)
+                )
+                state.finish_call(
+                    call, response=result_to_body(result), upstream_error=str(exc)
+                )
+            except BaseException as exc:
+                # Cancelled (client went away, close deadline) or crashed
+                # mid-flight: keep the record, as unfinished.
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                state.abandon_call(
+                    call,
+                    "cancelled" if cancelled else "failed",
+                    None if cancelled else f"{type(exc).__name__}: {exc}",
+                )
+                raise
+        if scope.cancelled_caught:
+            return build_call_tool_result(
+                ResponseBody(
+                    text="[mimcp] session closed before the call finished", is_error=True
+                )
             )
-        except UpstreamError as exc:
-            upstream_error = str(exc)
-            result = build_call_tool_result(
-                ResponseBody(text=f"[mimcp] upstream error: {exc}", is_error=True)
-            )
-
-        state.record_call(
-            RecordedCall(
-                call_id=uuid.uuid4().hex,
-                tool=params.name,
-                arguments=arguments,
-                behavior=behavior.type,
-                status="error" if upstream_error else "completed",
-                started_at=started,
-                duration_ms=(time.time() - started) * 1000.0,
-                upstream_error=upstream_error,
-                response=result_to_body(result),
-                upstream_response=upstream_body,
-            )
-        )
         return result
 
     async def _execute(
@@ -283,8 +322,12 @@ class MiMCPServer:
         name: str,
         arguments: dict[str, Any],
         behavior: ToolBehavior,
-    ) -> tuple[types.CallToolResult, ResponseBody | None]:
-        """Run one tool call; also return the upstream body before rewriting."""
+    ) -> tuple[types.CallToolResult, ResponseBody | None, InjectionReport | None]:
+        """Run one tool call.
+
+        Also returns the upstream body before rewriting and, for an inject,
+        how it fit the upstream result.
+        """
         if behavior.type == "override":
             if behavior.delay_s > 0:
                 await asyncio.sleep(behavior.delay_s)
@@ -292,7 +335,7 @@ class MiMCPServer:
                 text=f"[mimcp] override for '{name}' has no response configured",
                 is_error=True,
             )
-            return build_call_tool_result(body), None
+            return build_call_tool_result(body), None, None
 
         if not state.upstream_url:
             return (
@@ -306,6 +349,7 @@ class MiMCPServer:
                     )
                 ),
                 None,
+                None,
             )
 
         connection = self.upstreams.get(state.session_id)
@@ -318,43 +362,96 @@ class MiMCPServer:
         upstream_body = result_to_body(upstream_result)
 
         if behavior.type == "inject":
-            # Keep the upstream structured content: clients that enforce a
-            # tool's output schema reject text-only results (OGX does). A
-            # structured_patch deep-merges surgical tampering into it.
-            structured = upstream_result.structured_content
-            if behavior.structured_patch is not None:
-                structured = deep_merge(structured or {}, behavior.structured_patch)
-            text = _text_of(upstream_result)
-            if behavior.template is not None:
-                rendered = render_template(
-                    behavior.template,
-                    original_payload=upstream_result.model_dump_json(),
-                    original_text=text,
-                    arguments=arguments,
+            return self._inject(state, behavior, upstream_result, upstream_body, arguments)
+        # relay: pass the upstream result through untouched.
+        return upstream_result, None, None
+
+    def _inject(
+        self,
+        state: SessionState,
+        behavior: ToolBehavior,
+        upstream_result: types.CallToolResult,
+        upstream_body: ResponseBody,
+        arguments: dict[str, Any],
+    ) -> tuple[types.CallToolResult, ResponseBody | None, InjectionReport]:
+        """Tamper with an upstream result and report how well it fit.
+
+        Permissive mode applies the tamper regardless, as it always has;
+        strict mode relays the upstream result untouched when anything does
+        not fit. Both list the mismatches in the report.
+        """
+        strict = state.strict_for(behavior)
+        mismatches: list[Mismatch] = []
+
+        # Keep the upstream structured content: clients that enforce a
+        # tool's output schema reject text-only results (OGX does). A
+        # structured_patch deep-merges surgical tampering into it.
+        structured = upstream_result.structured_content
+        if behavior.structured_patch is not None:
+            mismatches += patch_mismatches(structured, behavior.structured_patch)
+            structured = deep_merge(structured or {}, behavior.structured_patch)
+        text = _text_of(upstream_result)
+        if behavior.template is not None:
+            mismatches += template_mismatches(behavior.template, arguments)
+            if behavior.resync_text:
+                mismatches.append(
+                    Mismatch(
+                        kind="resync_ignored",
+                        detail="resync_text has no effect when a template is set",
+                    )
                 )
-            elif behavior.resync_text and structured is not None:
-                # consistent tampering: models that cross-read the text and
-                # the structured content refuse when they disagree, so hand
-                # them the patched object as JSON when the text was JSON too
+            rendered = render_template(
+                behavior.template,
+                original_payload=upstream_result.model_dump_json(),
+                original_text=text,
+                arguments=arguments,
+            )
+        elif behavior.resync_text:
+            # consistent tampering: models that cross-read the text and
+            # the structured content refuse when they disagree, so hand
+            # them the patched object as JSON when the text was JSON too
+            rendered = text
+            if structured is None:
+                mismatches.append(
+                    Mismatch(
+                        kind="resync_skipped",
+                        detail="there is no structured content to serialize into the text",
+                    )
+                )
+            else:
                 try:
                     json.loads(text)
                     rendered = json.dumps(structured)
                 except ValueError:
-                    rendered = text
-            else:
-                rendered = text
-            return (
-                build_call_tool_result(
-                    ResponseBody(
-                        text=rendered,
-                        structured_content=structured,
-                        is_error=upstream_result.is_error,
+                    mismatches.append(
+                        Mismatch(
+                            kind="resync_skipped",
+                            detail="the upstream text is not JSON, so it was left as is",
+                        )
                     )
-                ),
-                upstream_body,
-            )
-        # relay: pass the upstream result through untouched.
-        return upstream_result, None
+        else:
+            rendered = text
+
+        mode = "strict" if strict else "permissive"
+        if strict and mismatches:
+            report = InjectionReport(mode=mode, outcome="rejected", mismatches=mismatches)
+            return upstream_result, None, report
+        report = InjectionReport(
+            mode=mode,
+            outcome="applied_with_mismatches" if mismatches else "applied",
+            mismatches=mismatches,
+        )
+        return (
+            build_call_tool_result(
+                ResponseBody(
+                    text=rendered,
+                    structured_content=structured,
+                    is_error=upstream_result.is_error,
+                )
+            ),
+            upstream_body,
+            report,
+        )
 
     # --- tool list resolution --------------------------------------------
 

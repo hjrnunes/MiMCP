@@ -8,10 +8,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from .config import Settings
 from .models import (
+    CloseRequest,
     CreatedSessionView,
     McpTarget,
     RecordedCall,
     SessionConfig,
+    SessionSnapshot,
     SessionView,
     SetToolsRequest,
     ToolInfo,
@@ -109,11 +111,38 @@ def create_api_router(
         return _session_view(_session_or_404(session_id))
 
     @router.delete("/sessions/{session_id}")
-    async def delete_session(session_id: str) -> dict[str, str]:
+    async def delete_session(session_id: str) -> dict[str, object]:
+        # Removing first makes the outcome unambiguous: exactly one of two
+        # concurrent DELETEs gets 200, the other (and any later one) 404.
+        state = registry.remove(session_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail=f"unknown session '{session_id}'")
+        state.force_close()
+        try:
+            await upstreams.disconnect(session_id)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"session '{session_id}' was deleted, but closing its upstream "
+                f"connection failed: {exc}",
+            ) from None
+        return {
+            "session_id": session_id,
+            "status": "deleted",
+            "counts": state.counts().model_dump(),
+        }
+
+    @router.get("/sessions/{session_id}/snapshot", response_model=SessionSnapshot)
+    async def get_snapshot(session_id: str) -> SessionSnapshot:
+        return _session_or_404(session_id).snapshot()
+
+    @router.post("/sessions/{session_id}/close", response_model=SessionSnapshot)
+    async def close_session(
+        session_id: str, body: CloseRequest | None = None
+    ) -> SessionSnapshot:
+        """Refuse new calls, drain in-flight ones, and return the sealed snapshot."""
         state = _session_or_404(session_id)
-        await upstreams.disconnect(session_id)
-        registry.remove(session_id)
-        return {"session_id": session_id, "status": "deleted"}
+        return await state.close((body or CloseRequest()).drain_timeout_s)
 
     # --- tools -----------------------------------------------------------
 
@@ -137,8 +166,15 @@ def create_api_router(
     @router.put("/sessions/{session_id}/tools")
     async def set_tools(session_id: str, body: SetToolsRequest) -> dict[str, object]:
         state = _session_or_404(session_id)
+        if state.lifecycle != "open":
+            raise HTTPException(
+                status_code=409,
+                detail=f"session is {state.lifecycle}; its configuration is frozen",
+            )
         _validate_tools(state, body.tools)
 
+        if body.strict is not None:
+            state.strict = body.strict
         if "upstream" in body.model_fields_set:
             await upstreams.disconnect(session_id)
             if body.upstream is None:
