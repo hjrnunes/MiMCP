@@ -502,6 +502,7 @@ async def test_passthrough_false_and_description_override(servers):
                         "response": None,
                         "template": None,
                         "structured_patch": None,
+                        "list_patches": None,
                         "resync_text": False,
                         "delay_s": 0.0,
                     },

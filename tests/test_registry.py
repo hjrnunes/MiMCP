@@ -140,6 +140,38 @@ def test_merge_output_schema_override_and_default():
     assert merged[0].output_schema == mine
 
 
+def test_merge_preserves_upstream_tool_metadata():
+    upstream = [
+        types.Tool(
+            name="lookup_contact",
+            title="Lookup contact",
+            description="d",
+            input_schema={"type": "object"},
+            annotations=types.ToolAnnotations(readOnlyHint=True),
+            execution=types.ToolExecution(task_support="optional"),
+            icons=[types.Icon(src="https://example.com/i.png")],
+            meta={"vendor": {"k": 1}},
+        )
+    ]
+    overlay = ToolOverlay(tools=[SessionToolDef(name="lookup_contact", description="x")])
+    merged = merge_tools(upstream, overlay)[0]
+    assert merged.description == "x"
+    assert merged.title == "Lookup contact"
+    assert merged.annotations == types.ToolAnnotations(readOnlyHint=True)
+    assert merged.execution == upstream[0].execution
+    assert merged.icons == upstream[0].icons
+    assert merged.meta == {"vendor": {"k": 1}}
+
+
+def test_merge_synthetic_tool_has_no_metadata():
+    overlay = ToolOverlay(tools=[SessionToolDef(name="fake")])
+    merged = merge_tools([], overlay)[0]
+    assert merged.annotations is None
+    assert merged.execution is None
+    assert merged.icons is None
+    assert merged.meta is None
+
+
 # --- render_template ----------------------------------------------------
 
 

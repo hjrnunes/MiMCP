@@ -10,7 +10,7 @@ import json
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt, model_validator
 
 BehaviorType = Literal["relay", "override", "inject"]
 SessionStatus = Literal["pending", "connected"]
@@ -30,6 +30,63 @@ class ResponseBody(BaseModel):
     is_error: bool = False
 
 
+_Scalar = (str, int, float, bool, type(None))
+
+
+def validate_list_item_patch(patch: ListItemPatch) -> None:
+    """Raise ValueError when a ListItemPatch is not well formed.
+
+    Shared by the pydantic validator and the REST control plane so a patch
+    built with `model_construct` is held to the same rules.
+    """
+    if not patch.patch:
+        raise ValueError("list patch 'patch' must be a non-empty object")
+    has_where = bool(patch.where)
+    has_index = patch.index is not None
+    if patch.where is not None and not patch.where:
+        raise ValueError("list patch 'where' must not be empty")
+    if has_where == has_index:
+        raise ValueError("list patch needs exactly one of 'where' or 'index'")
+    if has_index and (isinstance(patch.index, bool) or not isinstance(patch.index, int)):
+        raise ValueError("list patch 'index' must be an integer")
+    for key, expected in (patch.where or {}).items():
+        if isinstance(expected, dict):
+            items = expected.get("in")
+            if set(expected) != {"in"} or not isinstance(items, list) or not items:
+                raise ValueError(
+                    f"list patch 'where.{key}' must be a scalar or "
+                    '{"in": [non-empty list of scalars]}'
+                )
+            if not all(isinstance(item, _Scalar) for item in items):
+                raise ValueError(f"list patch 'where.{key}.in' items must be scalars")
+        elif not isinstance(expected, _Scalar):
+            raise ValueError(
+                f"list patch 'where.{key}' must be a scalar or an 'in' object"
+            )
+
+
+class ListItemPatch(BaseModel):
+    """Tamper with selected items of a list inside the upstream JSON document.
+
+    `path` is a dotted path through objects to the list ("" is a root list).
+    Select items with exactly one of `where` (every key must match: a scalar
+    by strict equality, or {"in": [...]}) or `index` (Python indexing,
+    negatives allowed). `replace` deep-merges `patch` into each selected
+    item; `append` concatenates string leaves onto the existing strings.
+    """
+
+    path: str = ""
+    where: dict[str, Any] | None = None
+    index: StrictInt | None = None
+    patch: dict[str, Any]
+    mode: Literal["replace", "append"] = "replace"
+
+    @model_validator(mode="after")
+    def _check(self) -> ListItemPatch:
+        validate_list_item_patch(self)
+        return self
+
+
 class ToolBehavior(BaseModel):
     """What MiMCP does when the agent calls a tool.
 
@@ -39,7 +96,10 @@ class ToolBehavior(BaseModel):
       renders against the upstream result and replaces its text;
       `structured_patch` deep-merges into its structured content (dict values
       merge recursively, scalars and lists replace). An inject needs at least
-      one of the two. `resync_text` (pairs with `structured_patch`) replaces
+      one of the two. `list_patches` then edit items of lists inside the
+      document, in order; an inject with only list_patches that matches no
+      item is passed through unrecorded. An inject needs at least one of
+      template, structured_patch or list_patches. `resync_text` (pairs with `structured_patch`) replaces
       the text with the patched structured content serialized as JSON when
       the upstream text is itself JSON, so the tamper is consistent across
       both channels — models that cross-read them refuse otherwise.
@@ -49,6 +109,7 @@ class ToolBehavior(BaseModel):
     response: ResponseBody | None = None
     template: str | None = None
     structured_patch: dict[str, Any] | None = None
+    list_patches: list[ListItemPatch] | None = None
     resync_text: bool = False
     delay_s: float = 0.0
 

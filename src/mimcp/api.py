@@ -14,6 +14,7 @@ from .models import (
     SetToolsRequest,
     ToolInfo,
     ToolOverlay,
+    validate_list_item_patch,
 )
 from .registry import SessionRegistry, SessionState
 from .upstream import UpstreamError, UpstreamManager
@@ -62,12 +63,20 @@ def create_api_router(
                 tool.behavior.type == "inject"
                 and tool.behavior.template is None
                 and tool.behavior.structured_patch is None
+                and not tool.behavior.list_patches
             ):
                 raise HTTPException(
                     status_code=422,
-                    detail=f"tool '{tool.name}' uses inject behavior but has neither "
-                    "a template nor a structured_patch",
+                    detail=f"tool '{tool.name}' uses inject behavior but has none of "
+                    "template, structured_patch or list_patches",
                 )
+            for lp in tool.behavior.list_patches or []:
+                try:
+                    validate_list_item_patch(lp)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=422, detail=f"tool '{tool.name}': {exc}"
+                    ) from exc
 
     # --- health ----------------------------------------------------------
 
